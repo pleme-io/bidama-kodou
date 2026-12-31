@@ -1358,7 +1358,9 @@ test "a wire for bytes carries what is no text, numbered or not, and its acknowl
   pump(queue(a, address(b), "plain"))
   assert take(b, 2000).body == text_bytes("plain")
   assert take(a, 2000).ack.n.nil?
-  assert raised(() -> link("127.0.0.1:0", {payloads: :letters})) != nil
+  assert raised(
+    () -> link("127.0.0.1:0", {channels: [:tide], payloads: :letters})
+  ) != nil
 end
 
 test "a gossiped crash arrives, verifies against its hash and lands in the immunity file once"
