@@ -44,8 +44,8 @@
   {
     "name": "a data frame is not acknowledged",
     "file": "kodou.b",
-    "find": "    tide_send(l.wire, f.from, ack_text(",
-    "replace": "    nil and tide_send(l.wire, f.from, ack_text("
+    "find": "      tide_send(\n        l.wire,\n        f.from,\n        ack_text(t - f.sent_ms, f.bytes, came.n, seen),\n        t\n      )\n",
+    "replace": "      nil\n"
   },
   {
     "name": "the bucket's MTU refusal is ignored",
