@@ -56,12 +56,19 @@ def part_room()
 end
 
 @doc """
-link: one end of the wire bound to `addr`, with the channels `channels:` names (`%i[flash tide]`), a Flash bucket from `flash:` and a Tide controller from `tide:` (ibuki's defaults), and the Tide ring's bounds from `ring:`.
+link: one end of the wire bound to `addr`, with the channels `channels:` names (`%i[flash tide]`), a Flash bucket from `flash:` and a Tide controller from `tide:` (ibuki's defaults), and the Tide ring's bounds from `ring:`. One acknowledgement may speak for `together:` frames of a road that came together (4), at most the 24 it can name.
 
     link("127.0.0.1:0", {channels: [:tide]}).flight #=> 0
 """
 def link(addr, opts)
-  checked(opts, %i[channels flash ring tide])
+  checked(opts, %i[channels flash ring tide together])
+  together = opts[:together] or 4
+  if not integer?(together) or together < 1 or together > 24
+    raise(
+      :bad_option,
+      "one acknowledgement speaks for 1 to 24 frames, got #{to_s(together)}"
+    )
+  end
   channels = opts[:channels] or %i[flash tide]
   if is_empty(channels) or
       not every?((c) -> member?(c, %i[flash tide]), channels)
@@ -87,7 +94,10 @@ def link(addr, opts)
     moved: 0,
     evicted: 0,
     sent: nil,
-    seen: {}
+    seen: {},
+    together:,
+    unsaid: 0,
+    held: nil
   }
 end
 
@@ -265,6 +275,19 @@ def came?(seen, n)
 end
 
 @doc """
+upto: how many frames of a road's `out` have a number up to `top`, looked for from `i` on. They stand in the order they were sent, so the first newer one ends it.
+
+    upto([{n: 1}, {n: 3}, {n: 4}], 3, 0) #=> 2
+"""
+def upto(out, top, i)
+  if i >= size(out) or out[i].n > top
+    i
+  else
+    upto(out, top, i + 1)
+  end
+end
+
+@doc """
 settled: the `road` after an acknowledgement, the `bytes` it shows to have arrived, and the frames it shows to be `lost`: those that did not come and were sent three or more before the highest that did, which is how far frames may overtake each other (RFC 9002). An acknowledgement names all numbers that came lately, so one that is lost costs nothing.
 
     settled(road, {n: 4}, 9) #=> {road: {**road, heard: 9}, lost: [], bytes: 0}
@@ -272,7 +295,7 @@ settled: the `road` after an acknowledgement, the `bytes` it shows to have arriv
 def settled(r, ack, now)
   seen = ack[:seen] or {top: ack.n, before: 0}
   top = seen.top
-  near = blue::take(retsu::count_where((e) -> e.n <= top, r.out), r.out)
+  near = blue::take(upto(r.out, top, 0), r.out)
   came = filter((e) -> e.n == ack.n or came?(seen, e.n), near)
   others = filter((e) -> e.n != ack.n and not came?(seen, e.n), near)
   lost = filter((e) -> e.n + 3 <= top, others)
@@ -343,12 +366,12 @@ def framed(payload)
 end
 
 @doc """
-take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured, and with its number when it came on a `road`, and its body delivered; an acknowledgement moves the window, when its frame came on no road, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came.
+take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured, and with its number when it came on a `road`, and its body delivered; when more frames of the same road wait already, the last of them answers for all, up to the link's `together:`; an acknowledgement moves the window, when its frame came on no road, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came.
 
     take(link("127.0.0.1:0", {}), 0).idle #=> true
 """
 def take(l, timeout_ms)
-  f = tide_next(l.wire, timeout_ms)
+  f = l.held or tide_next(l.wire, timeout_ms)
   if f.nil?
     {link: l, from: nil, body: nil, ack: nil, idle: true}
   elsif starts_with?(f.payload, "d") or starts_with?(f.payload, "n")
@@ -357,13 +380,35 @@ def take(l, timeout_ms)
     seen = if not came.n.nil?
       seen_after(get(l.seen, f.from), came.n)
     end
-    tide_send(l.wire, f.from, ack_text(t - f.sent_ms, f.bytes, came.n, seen), t)
+    after = if not came.n.nil? and l.unsaid + 1 < l.together
+      tide_next(l.wire, 0)
+    end
+    more = not after.nil? and
+      after.from == f.from and
+      starts_with?(after.payload, "n")
+    if not more
+      tide_send(
+        l.wire,
+        f.from,
+        ack_text(t - f.sent_ms, f.bytes, came.n, seen),
+        t
+      )
+    end
     {
-      link: if seen.nil?
-        l
-      else
-        {**l, seen: assoc(l.seen, f.from, seen)}
-      end,
+      link: {
+        **l,
+        held: after,
+        unsaid: if more
+          l.unsaid + 1
+        else
+          0
+        end,
+        seen: if seen.nil?
+          l.seen
+        else
+          assoc(l.seen, f.from, seen)
+        end
+      },
       from: f.from,
       body: came.body,
       ack: nil,
@@ -376,7 +421,7 @@ def take(l, timeout_ms)
     else
       acked(l, ack.delay_ms, ack.bytes)
     end
-    {link: moved, from: f.from, body: nil, ack:, idle: false}
+    {link: {**moved, held: nil}, from: f.from, body: nil, ack:, idle: false}
   end
 end
 
@@ -1199,10 +1244,43 @@ test "a frame on a road arrives whole, its acknowledgement names it, and the roa
   heard = take(b, 2000)
   assert heard.body == "x: 1"
   assert take(heard.link, 2000).body == ""
-  assert take(a, 2000).link.tide == a.tide
-  done = settled(two, take(a, 2000).ack, now_ms)
+  told = take(a, 2000)
+  assert told.link.tide == a.tide
+  done = settled(two, told.ack, now_ms)
   assert [done.road.flight, done.road.out, done.lost, done.bytes] ==
     [0, [], [], two.flight]
+end
+
+test "one acknowledgement speaks for the frames that came together, and a frame that is alone gets its own at once", {
+  kind: :integration,
+  allow: %i[clock comm_scavenger]
+}
+  heard = fn(l, wait)
+    got = take(l, wait)
+    if got.idle
+      []
+    else
+      append([got], heard(got.link, 100))
+    end
+  end
+  told = fn(together, n)
+    a = link("127.0.0.1:0", {channels: [:tide]})
+    b = link("127.0.0.1:0", {channels: [:tide], together:})
+    sent = reduce(
+      (r, i) -> send_on(a, address(b), r, "#{i}", i, now_ms),
+      road,
+      range(n)
+    )
+    bodies = map((g) -> g.body, heard(b, 2000))
+    acks = map((g) -> g.ack, heard(a, 2000))
+    left = reduce((r, k) -> settled(r, k, now_ms).road, sent, acks)
+    [bodies == map(to_s, range(n)), size(acks), left.flight]
+  end
+  assert told(4, 8) == [true, 2, 0]
+  assert told(1, 8) == [true, 8, 0]
+  assert told(4, 1) == [true, 1, 0]
+  assert raised(() -> link("127.0.0.1:0", {channels: [:tide], together: 25})) ==
+    :bad_option
 end
 
 test "a gossiped crash arrives, verifies against its hash and lands in the immunity file once"
@@ -1310,4 +1388,8 @@ end
 
 test "framed"
   assert framed("n12:a:b") == {n: 12, body: "a:b"}
+end
+
+test "upto"
+  assert upto([{n: 1}, {n: 3}, {n: 4}], 3, 0) == 2
 end

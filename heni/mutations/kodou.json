@@ -166,5 +166,7 @@
     "file": "kodou.b",
     "find": "seen_after(get(l.seen, f.from), came.n)",
     "replace": "seen_after(nil, came.n)"
-  }
+  },
+{"name": "every frame gets its own acknowledgement", "file": "kodou.b", "find": "l.unsaid + 1 < l.together", "replace": "l.unsaid + 1 < 1"},
+{"name": "a frame alone waits for others before it is answered", "file": "kodou.b", "find": "    if not more\n", "replace": "    if not after.nil?\n"}
 ]
