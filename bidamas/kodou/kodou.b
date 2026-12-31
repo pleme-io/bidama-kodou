@@ -168,14 +168,14 @@ end
 
 # waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
-take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured and its body delivered; an acknowledgement moves the window; `idle:` when none came.
+take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured and its body delivered; an acknowledgement moves the window, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came.
 
     take(link("127.0.0.1:0", {}), 0).idle #=> true
 """
 def take(l, timeout_ms)
   f = tide_next(l.wire, timeout_ms)
   if f.nil?
-    {link: l, from: nil, body: nil, idle: true}
+    {link: l, from: nil, body: nil, ack: nil, idle: true}
   elsif starts_with?(f.payload, "d")
     t = now_ms
     tide_send(
@@ -184,7 +184,13 @@ def take(l, timeout_ms)
       "a#{json_stringify({delay_ms: t - f.sent_ms, bytes: f.bytes})}",
       t
     )
-    {link: l, from: f.from, body: drop_chars(f.payload, 1), idle: false}
+    {
+      link: l,
+      from: f.from,
+      body: drop_chars(f.payload, 1),
+      ack: nil,
+      idle: false
+    }
   else
     ack = ack_of(f.payload)
     moved = if ack.nil?
@@ -192,7 +198,7 @@ def take(l, timeout_ms)
     else
       acked(l, ack.delay_ms, ack.bytes)
     end
-    {link: moved, from: f.from, body: nil, idle: false}
+    {link: moved, from: f.from, body: nil, ack:, idle: false}
   end
 end
 
@@ -884,7 +890,10 @@ test "a Tide frame is acknowledged with the delay it measured, and the acknowled
   t = take(b, 2000)
   assert t.body == "bulk"
   assert t.from == address(a)
+  assert t.ack.nil?
   back = take(sent, 2000)
+  assert back.ack.bytes == 14
+  assert back.ack.delay_ms == last(back.link.tide.current)
   assert back.body.nil? and not back.idle
   assert back.link.flight == 0
   assert size(back.link.tide.current) == 1
