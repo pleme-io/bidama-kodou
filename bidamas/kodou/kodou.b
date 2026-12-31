@@ -343,7 +343,7 @@ def framed(payload)
 end
 
 @doc """
-take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured, and with its number when it came on a `road`, and its body delivered; an acknowledgement moves the window, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came.
+take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured, and with its number when it came on a `road`, and its body delivered; an acknowledgement moves the window, when its frame came on no road, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came.
 
     take(link("127.0.0.1:0", {}), 0).idle #=> true
 """
@@ -371,7 +371,7 @@ def take(l, timeout_ms)
     }
   else
     ack = ack_of(f.payload)
-    moved = if ack.nil?
+    moved = if ack.nil? or not ack.n.nil?
       l
     else
       acked(l, ack.delay_ms, ack.bytes)
@@ -1199,7 +1199,7 @@ test "a frame on a road arrives whole, its acknowledgement names it, and the roa
   heard = take(b, 2000)
   assert heard.body == "x: 1"
   assert take(heard.link, 2000).body == ""
-  take(a, 2000)
+  assert take(a, 2000).link.tide == a.tide
   done = settled(two, take(a, 2000).ack, now_ms)
   assert [done.road.flight, done.road.out, done.lost, done.bytes] ==
     [0, [], [], two.flight]
