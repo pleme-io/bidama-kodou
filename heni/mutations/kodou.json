@@ -44,8 +44,8 @@
   {
     "name": "a data frame is not acknowledged",
     "file": "kodou.b",
-    "find": "    tide_send(\n      l.wire,\n      f.from,",
-    "replace": "    nil and tide_send(\n      l.wire,\n      f.from,"
+    "find": "    tide_send(l.wire, f.from, ack_text(",
+    "replace": "    nil and tide_send(l.wire, f.from, ack_text("
   },
   {
     "name": "the bucket's MTU refusal is ignored",
@@ -140,8 +140,8 @@
   {
     "name": "a frame that was overtaken once counts as lost",
     "file": "kodou.b",
-    "find": "lost = filter((e) -> e.n + 3 <= came.n, before)",
-    "replace": "lost = before"
+    "find": "lost = filter((e) -> e.n + 3 <= top, others)",
+    "replace": "lost = others"
   },
   {
     "name": "the bytes of a lost frame stay on the road",
@@ -162,9 +162,9 @@
     "replace": "false"
   },
   {
-    "name": "a numbered frame is acknowledged without its number",
+    "name": "an acknowledgement names only the frame it answers",
     "file": "kodou.b",
-    "find": "bytes: f.bytes, n: came.n})",
-    "replace": "bytes: f.bytes})"
+    "find": "seen_after(get(l.seen, f.from), came.n)",
+    "replace": "seen_after(nil, came.n)"
   }
 ]

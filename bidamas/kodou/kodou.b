@@ -86,7 +86,8 @@ def link(addr, opts)
     flight: 0,
     moved: 0,
     evicted: 0,
-    sent: nil
+    sent: nil,
+    seen: {}
   }
 end
 
@@ -228,41 +229,74 @@ def without(r, gone, out, now)
 end
 
 @doc """
-settled: the `road` after an acknowledgement, and the frames it shows to be `lost`: those sent three or more before the one that arrived, which is how far frames may overtake each other (RFC 9002). An acknowledgement of a frame that is no longer on the road changes nothing but when the peer was heard.
+seen_after: which numbers came on a road, after one more: the highest is `top`, and bit k of `before` says that `top - 1 - k` came too, for the last 24.
 
-    settled(road, {n: 4}, 9) #=> {road: {**road, heard: 9}, lost: []}
+    seen_after({top: 4, before: 1}, 6) #=> {top: 6, before: 6}
+"""
+def seen_after(seen, n)
+  if seen.nil?
+    {top: n, before: 0}
+  elsif n > seen.top
+    step = n - seen.top
+    {
+      top: n,
+      before: if step > 24
+        0
+      else
+        (seen.before * expt(2, step) + expt(2, step - 1)) % 16_777_216
+      end
+    }
+  elsif n == seen.top or came?(seen, n) or seen.top - n > 24
+    seen
+  else
+    {**seen, before: seen.before + expt(2, seen.top - 1 - n)}
+  end
+end
+
+@doc """
+came?: whether a number is among those that came.
+
+    map((n) -> came?({top: 6, before: 6}, n), [6, 5, 4, 3]) #=> [true, false, true, true]
+"""
+def came?(seen, n)
+  back = seen.top - n
+  back == 0 or
+    back > 0 and back <= 24 and floor(seen.before / expt(2, back - 1)) % 2 == 1
+end
+
+@doc """
+settled: the `road` after an acknowledgement, the `bytes` it shows to have arrived, and the frames it shows to be `lost`: those that did not come and were sent three or more before the highest that did, which is how far frames may overtake each other (RFC 9002). An acknowledgement names all numbers that came lately, so one that is lost costs nothing.
+
+    settled(road, {n: 4}, 9) #=> {road: {**road, heard: 9}, lost: [], bytes: 0}
 """
 def settled(r, ack, now)
-  at = if not is_empty(r.out) and first(r.out).n == ack.n
-    0
-  else
-    position(ack.n, map((e) -> e.n, r.out))
-  end
-  if at < 0
-    {road: {**r, heard: now}, lost: []}
-  else
-    came = r.out[at]
-    before = blue::take(at, r.out)
-    lost = filter((e) -> e.n + 3 <= came.n, before)
-    felt = now - came.at
-    after = without(
-      r,
-      push(lost, came),
-      append(drop(size(lost), before), drop(at + 1, r.out)),
-      now
-    )
-    {
-      road: {
-        **after.road,
-        rtt_ms: if r.rtt_ms.nil?
-          felt
-        else
-          (7 * r.rtt_ms + felt) / 8
-        end
-      },
-      lost:
-    }
-  end
+  seen = ack[:seen] or {top: ack.n, before: 0}
+  top = seen.top
+  near = blue::take(retsu::count_where((e) -> e.n <= top, r.out), r.out)
+  came = filter((e) -> e.n == ack.n or came?(seen, e.n), near)
+  others = filter((e) -> e.n != ack.n and not came?(seen, e.n), near)
+  lost = filter((e) -> e.n + 3 <= top, others)
+  felt = retsu::find_first((e) -> e.n == ack.n, came)
+  after = without(
+    r,
+    append(came, lost),
+    append(drop(size(lost), others), drop(size(near), r.out)),
+    now
+  )
+  {
+    road: {
+      **after.road,
+      rtt_ms: if felt.nil?
+        r.rtt_ms
+      elsif r.rtt_ms.nil?
+        now - felt.at
+      else
+        (7 * r.rtt_ms + now - felt.at) / 8
+      end
+    },
+    lost:,
+    bytes: sum(map((e) -> e.bytes, came))
+  }
 end
 
 @doc """
@@ -320,13 +354,21 @@ def take(l, timeout_ms)
   elsif starts_with?(f.payload, "d") or starts_with?(f.payload, "n")
     t = now_ms
     came = framed(f.payload)
-    tide_send(
-      l.wire,
-      f.from,
-      "a#{json_stringify({delay_ms: t - f.sent_ms, bytes: f.bytes, n: came.n})}",
-      t
-    )
-    {link: l, from: f.from, body: came.body, ack: nil, idle: false}
+    seen = if not came.n.nil?
+      seen_after(get(l.seen, f.from), came.n)
+    end
+    tide_send(l.wire, f.from, ack_text(t - f.sent_ms, f.bytes, came.n, seen), t)
+    {
+      link: if seen.nil?
+        l
+      else
+        {**l, seen: assoc(l.seen, f.from, seen)}
+      end,
+      from: f.from,
+      body: came.body,
+      ack: nil,
+      idle: false
+    }
   else
     ack = ack_of(f.payload)
     moved = if ack.nil?
@@ -339,16 +381,38 @@ def take(l, timeout_ms)
 end
 
 @doc """
-ack_of: the delay and bytes an acknowledgement's payload names, and the number of the frame when it had one, or nil for anything that is not an acknowledgement.
+ack_text: the payload of an acknowledgement: the delay and the bytes of one frame, and for a frame of a road its number and the numbers that came lately.
 
-    ack_of("a{\"bytes\":9,\"delay_ms\":4,\"n\":2}") #=> {delay_ms: 4, bytes: 9, n: 2}
+    ack_text(4, 9, nil, nil) #=> "a{\"bytes\":9,\"delay_ms\":4}"
+"""
+def ack_text(delay_ms, bytes, n, seen)
+  "a#{json_stringify(
+  if n.nil?
+    {delay_ms:, bytes:}
+  else
+    {delay_ms:, bytes:, n:, top: seen.top, before: seen.before}
+  end
+)}"
+end
+
+@doc """
+ack_of: the delay and bytes an acknowledgement's payload names, and for a frame of a road its number and those that came lately, or nil for anything that is not an acknowledgement.
+
+    ack_of("a{\"bytes\":9,\"delay_ms\":4}") #=> {delay_ms: 4, bytes: 9, n: nil, seen: nil}
 """
 def ack_of(payload)
   doc = if starts_with?(payload, "a")
     json_read(drop_chars(payload, 1)) rescue nil
   end
   if map?(doc) and integer?(doc["delay_ms"]) and integer?(doc["bytes"])
-    {delay_ms: doc["delay_ms"], bytes: doc["bytes"], n: doc["n"]}
+    {
+      delay_ms: doc["delay_ms"],
+      bytes: doc["bytes"],
+      n: doc["n"],
+      seen: if every?(integer?, map((k) -> get(doc, k), %w[n top before]))
+        {top: doc["top"], before: doc["before"]}
+      end
+    }
   end
 end
 
@@ -989,8 +1053,9 @@ end
 
 test "an acknowledgement reads back only when it names its delay and bytes"
   assert ack_of("a{\"bytes\":9,\"delay_ms\":4}") ==
-    {delay_ms: 4, bytes: 9, n: nil}
-  assert ack_of("a{\"bytes\":9,\"delay_ms\":4,\"n\":2}").n == 2
+    {delay_ms: 4, bytes: 9, n: nil, seen: nil}
+  seen = {top: 7, before: 3}
+  assert ack_of(ack_text(4, 9, 2, seen)) == {delay_ms: 4, bytes: 9, n: 2, seen:}
   assert ack_of("a{\"bytes\":9}").nil?
   assert ack_of("a{").nil?
   assert ack_of("d{\"bytes\":9,\"delay_ms\":4}").nil?
@@ -1089,7 +1154,27 @@ test "an acknowledgement shows which frames are lost, and their bytes leave the 
   assert [tags(far), far.road.flight, far.road.rtt_ms] == [%w[t1 t2], 100, 42]
   assert map((e) -> e.n, far.road.out) == [4]
   twice = settled(far.road, {n: 5}, 70)
-  assert twice == {road: {**far.road, heard: 70}, lost: []}
+  assert twice == {road: {**far.road, heard: 70}, lost: [], bytes: 0}
+end
+
+test "the numbers that came lately are kept in any order they come, and forgotten after 24"
+  after = (ns) -> reduce(seen_after, nil, ns)
+  known = (ns) -> filter((n) -> came?(after(ns), n), range(60))
+  assert known([0]) == [0]
+  assert known([0, 1, 2, 5]) == [0, 1, 2, 5]
+  assert known([5, 2, 0, 2, 1]) == [0, 1, 2, 5]
+  assert known(range(40)) == range(15, 40)
+  assert known([3, 4, 28]) == [4, 28]
+  assert known([3, 40]) == [40]
+  assert known([40, 3]) == [40]
+end
+
+test "an acknowledgement that was lost costs nothing: the next one names what came before it"
+  r = roads(8, (k) -> k)
+  s = settled(r, {n: 7, seen: reduce(seen_after, nil, [0, 1, 3, 4, 5, 7])}, 50)
+  assert map((e) -> e.n, s.lost) == [2]
+  assert map((e) -> e.n, s.road.out) == [6]
+  assert [s.bytes, s.road.flight, s.road.rtt_ms] == [600, 100, 43]
 end
 
 test "the last frames of a burst are lost when their peer stays silent, and only those that waited long enough"
@@ -1111,11 +1196,13 @@ test "a frame on a road arrives whole, its acknowledgement names it, and the roa
   one = send_on(a, address(b), road, "x: 1", :one, now_ms)
   two = send_on(a, address(b), one, "", :two, now_ms)
   assert two.flight == size(text_bytes("n0:x: 1n1:")) + 18
-  assert map((_i) -> take(b, 2000).body, range(2)) == ["x: 1", ""]
-  first_back = take(a, 2000).ack
-  back = settled(two, first_back, now_ms)
-  done = settled(back.road, take(a, 2000).ack, now_ms)
-  assert [done.road.flight, done.road.out, done.lost] == [0, [], []]
+  heard = take(b, 2000)
+  assert heard.body == "x: 1"
+  assert take(heard.link, 2000).body == ""
+  take(a, 2000)
+  done = settled(two, take(a, 2000).ack, now_ms)
+  assert [done.road.flight, done.road.out, done.lost, done.bytes] ==
+    [0, [], [], two.flight]
 end
 
 test "a gossiped crash arrives, verifies against its hash and lands in the immunity file once"
