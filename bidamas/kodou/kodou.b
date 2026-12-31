@@ -56,12 +56,12 @@ def part_room()
 end
 
 @doc """
-link: one end of the wire bound to `addr`, with the channels `channels:` names (`%i[flash tide]`), a Flash bucket from `flash:` and a Tide controller from `tide:` (ibuki's defaults), and the Tide ring's bounds from `ring:`. One acknowledgement may speak for `together:` frames of a road that came together (4), at most the 24 it can name. `clock:` gives the time in ms for all that Tide does (the host's clock); a test that gives its own repeats on any machine.
+link: one end of the wire bound to `addr`, with the channels `channels:` names (`%i[flash tide]`), a Flash bucket from `flash:` and a Tide controller from `tide:` (ibuki's defaults), and the Tide ring's bounds from `ring:`. `payloads: :bytes` makes it a wire for bytes: what comes is a list of bytes and may be anything; without it the host drops a frame that is no text. One acknowledgement may speak for `together:` frames of a road that came together (4), at most the 24 it can name. `clock:` gives the time in ms for all that Tide does (the host's clock); a test that gives its own repeats on any machine.
 
     link("127.0.0.1:0", {channels: [:tide]}).flight #=> 0
 """
 def link(addr, opts)
-  checked(opts, %i[channels clock flash ring tide together])
+  checked(opts, %i[channels clock flash payloads ring tide together])
   together = opts[:together] or 4
   if not integer?(together) or together < 1 or together > 24
     raise(
@@ -81,7 +81,14 @@ def link(addr, opts)
     flash_open(addr)
   end
   wire = if member?(:tide, channels)
-    tide_open(w or addr, opts[:ring] or {})
+    tide_open(
+      w or addr,
+      if opts[:payloads].nil?
+        opts[:ring] or {}
+      else
+        {**opts[:ring] or {}, payloads: opts.payloads}
+      end
+    )
   else
     w
   end
@@ -212,12 +219,22 @@ def road()
 end
 
 @doc """
-send_on: the road after one frame was sent on it at once. The frame carries its number and its acknowledgement names it. `tag` is what the sender calls it, and comes back when the frame is lost.
+send_on: the road after one frame was sent on it at once. The frame carries its number and its acknowledgement names it. `body` is a text or a list of bytes. `tag` is what the sender calls it, and comes back when the frame is lost.
 
     send_on(link("127.0.0.1:0", {}), "127.0.0.1:9", road, "bulk", :first, 0).count #=> 1
 """
 def send_on(l, peer, r, body, tag, now)
-  bytes = tide_send(l.wire, peer, "n#{r.count}:#{body}", now)
+  head = "n#{r.count}:"
+  bytes = tide_send(
+    l.wire,
+    peer,
+    if string?(body)
+      "#{head}#{body}"
+    else
+      append(text_bytes(head), body)
+    end,
+    now
+  )
   {
     **r,
     count: r.count + 1,
@@ -350,17 +367,42 @@ def unmarked(payload)
 end
 
 @doc """
-framed: the number of a data frame, nil when it was not sent on a road, and the body it carries.
+marked?: whether a payload, a text or its bytes, begins with a letter.
+
+    [marked?("dx", "d"), marked?([100, 0], "d"), marked?([], "d")] #=> [true, true, false]
+"""
+def marked?(payload, mark)
+  if string?(payload)
+    starts_with?(payload, mark)
+  else
+    not is_empty(payload) and payload[0] == text_bytes(mark)[0]
+  end
+end
+
+@doc """
+framed: the number of a data frame, nil when it was not sent on a road, and the body it carries: a text when the payload is one, else bytes.
 
     framed("n12:a:b") #=> {n: 12, body: "a:b"}
+    framed([110, 49, 58, 0, 255]) #=> {n: 1, body: [0, 255]}
 """
 def framed(payload)
-  if starts_with?(payload, "d")
-    {n: nil, body: unmarked(payload)}
+  whole = marked?(payload, "d")
+  if string?(payload)
+    if whole
+      {n: nil, body: unmarked(payload)}
+    else
+      {
+        n: to_int(drop_chars(before_first(payload, ":"), 1)),
+        body: after_first(payload, ":")
+      }
+    end
+  elsif whole
+    {n: nil, body: drop(1, payload)}
   else
+    at = blue::max(1, position(58, payload))
     {
-      n: to_int(drop_chars(before_first(payload, ":"), 1)),
-      body: after_first(payload, ":")
+      n: to_int(bytes_text(drop(1, blue::take(at, payload))) or ""),
+      body: drop(at + 1, payload)
     }
   end
 end
@@ -374,7 +416,7 @@ def take(l, timeout_ms)
   f = l.held or tide_next(l.wire, timeout_ms)
   if f.nil?
     {link: l, from: nil, body: nil, ack: nil, idle: true}
-  elsif starts_with?(f.payload, "d") or starts_with?(f.payload, "n")
+  elsif marked?(f.payload, "d") or marked?(f.payload, "n")
     t = (l.clock)()
     came = framed(f.payload)
     seen = if not came.n.nil?
@@ -385,7 +427,7 @@ def take(l, timeout_ms)
     end
     more = not after.nil? and
       after.from == f.from and
-      starts_with?(after.payload, "n")
+      marked?(after.payload, "n")
     if not more
       tide_send(
         l.wire,
@@ -446,8 +488,13 @@ ack_of: the delay and bytes an acknowledgement's payload names, and for a frame 
     ack_of("a{\"bytes\":9,\"delay_ms\":4}") #=> {delay_ms: 4, bytes: 9, n: nil, seen: nil}
 """
 def ack_of(payload)
-  doc = if starts_with?(payload, "a")
-    json_read(drop_chars(payload, 1)) rescue nil
+  text = if string?(payload)
+    payload
+  else
+    bytes_text(payload)
+  end
+  doc = if not text.nil? and starts_with?(text, "a")
+    json_read(drop_chars(text, 1)) rescue nil
   end
   if map?(doc) and integer?(doc["delay_ms"]) and integer?(doc["bytes"])
     {
@@ -1296,6 +1343,22 @@ test "one acknowledgement speaks for the frames that came together, and a frame 
   assert told(4, 1) == [true, 1, 0]
   assert raised(() -> link("127.0.0.1:0", {channels: [:tide], together: 25})) ==
     :bad_option
+end
+
+test "a wire for bytes carries what is no text, numbered or not, and its acknowledgements read back", {
+  kind: :integration,
+  allow: %i[clock comm_scavenger]
+}
+  a = link("127.0.0.1:0", {channels: [:tide], payloads: :bytes})
+  b = link("127.0.0.1:0", {channels: [:tide], payloads: :bytes})
+  any = append([58, 0, 255, 254], range(256))
+  r = send_on(a, address(b), road, any, :any, now_ms)
+  assert take(b, 2000).body == any
+  assert settled(r, take(a, 2000).ack, now_ms).road.out == []
+  pump(queue(a, address(b), "plain"))
+  assert take(b, 2000).body == text_bytes("plain")
+  assert take(a, 2000).ack.n.nil?
+  assert raised(() -> link("127.0.0.1:0", {payloads: :letters})) != nil
 end
 
 test "a gossiped crash arrives, verifies against its hash and lands in the immunity file once"
