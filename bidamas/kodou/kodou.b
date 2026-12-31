@@ -399,7 +399,7 @@ def framed(payload)
   elsif whole
     {n: nil, body: drop(1, payload)}
   else
-    at = blue::max(1, position(58, payload))
+    at = blue::max(1, position(58, blue::take(24, payload)))
     {
       n: to_int(bytes_text(drop(1, blue::take(at, payload))) or ""),
       body: drop(at + 1, payload)
