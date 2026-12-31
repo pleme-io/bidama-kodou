@@ -166,6 +166,19 @@ def acked(l, delay_ms, bytes)
   }
 end
 
+@doc """
+unmarked: what a frame carries after its one-letter mark `d`. A link moves hundreds of full frames a second, so the letter is cut in one native pass; only a body that begins with the mark itself is cut letter by letter.
+
+    unmarked("dhello") #=> "hello"
+"""
+def unmarked(payload)
+  if starts_with?(payload, "dd")
+    drop_chars(payload, 1)
+  else
+    trim(payload, {side: :start, chars: "d"})
+  end
+end
+
 # waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
 take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured and its body delivered; an acknowledgement moves the window, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came.
@@ -184,13 +197,7 @@ def take(l, timeout_ms)
       "a#{json_stringify({delay_ms: t - f.sent_ms, bytes: f.bytes})}",
       t
     )
-    {
-      link: l,
-      from: f.from,
-      body: drop_chars(f.payload, 1),
-      ack: nil,
-      idle: false
-    }
+    {link: l, from: f.from, body: unmarked(f.payload), ack: nil, idle: false}
   else
     ack = ack_of(f.payload)
     moved = if ack.nil?
@@ -880,6 +887,10 @@ test "a frame the host's rate refuses is sent again once the host's wait has pas
   done = reduce((l, _i) -> emit(l, address(b), big), a, range(14))
   assert flash_stats(done.wire).sent == 14
   assert flash_stats(done.wire).refused >= 1
+end
+
+test "a body comes back as it was sent, also when it begins with the mark of its frame"
+  assert map(unmarked, %w[dhello ddata dddd d]) == ["hello", "data", "ddd", ""]
 end
 
 test "a Tide frame is acknowledged with the delay it measured, and the acknowledgement grows the window"
