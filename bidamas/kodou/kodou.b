@@ -366,7 +366,7 @@ def framed(payload)
 end
 
 @doc """
-take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured, and with its number when it came on a `road`, and its body delivered; when more frames of the same road wait already, the last of them answers for all, up to the link's `together:`; an acknowledgement moves the window, when its frame came on no road, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came.
+take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured, and with its number when it came on a `road`, and its body delivered; when more frames of the same road wait already, the last of them answers for all, up to the link's `together:`; an acknowledgement moves the window, when its frame came on no road, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came. Keep the `link:` it gives, also when you refuse the frame: it may hold the next frame already, and an older link gives that one again.
 
     take(link("127.0.0.1:0", {}), 0).idle #=> true
 """
