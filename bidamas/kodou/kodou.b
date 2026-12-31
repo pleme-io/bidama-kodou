@@ -56,12 +56,12 @@ def part_room()
 end
 
 @doc """
-link: one end of the wire bound to `addr`, with the channels `channels:` names (`%i[flash tide]`), a Flash bucket from `flash:` and a Tide controller from `tide:` (ibuki's defaults), and the Tide ring's bounds from `ring:`. One acknowledgement may speak for `together:` frames of a road that came together (4), at most the 24 it can name.
+link: one end of the wire bound to `addr`, with the channels `channels:` names (`%i[flash tide]`), a Flash bucket from `flash:` and a Tide controller from `tide:` (ibuki's defaults), and the Tide ring's bounds from `ring:`. One acknowledgement may speak for `together:` frames of a road that came together (4), at most the 24 it can name. `clock:` gives the time in ms for all that Tide does (the host's clock); a test that gives its own repeats on any machine.
 
     link("127.0.0.1:0", {channels: [:tide]}).flight #=> 0
 """
 def link(addr, opts)
-  checked(opts, %i[channels flash ring tide together])
+  checked(opts, %i[channels clock flash ring tide together])
   together = opts[:together] or 4
   if not integer?(together) or together < 1 or together > 24
     raise(
@@ -88,6 +88,7 @@ def link(addr, opts)
   {
     wire:,
     channels:,
+    clock: opts[:clock] or (() -> now_ms),
     flash: flash(opts[:flash] or {}),
     tide: tide(opts[:tide] or {}),
     flight: 0,
@@ -152,7 +153,6 @@ def emit(l, peer, payload)
   end
 end
 
-# waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
 queue: the link with one Tide data frame for `peer` in the host's ring, counting the oldest frames the ring evicted to hold it.
 
@@ -162,14 +162,13 @@ def queue(l, peer, body)
   {**l, evicted: l.evicted + tide_put(l.wire, peer, "d#{body}")}
 end
 
-# waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
 pump: the link after the ring released what the Tide window allows: the controller's window less the bytes in flight, each frame stamped with the clock. When nothing was acknowledged for `quiet_ms`, what is in flight counts as lost: a lost frame is never acknowledged, so its bytes would fill the window for ever.
 
     pump(link("127.0.0.1:0", {})).flight #=> 0
 """
 def pump(l)
-  now = now_ms
+  now = (l.clock)()
   open = if l.flight > 0 and now - l.moved > quiet_ms
     {**l, flight: 0, tide: tide_loss(l.tide)}
   else
@@ -194,11 +193,12 @@ acked: the link after an acknowledgement of `bytes` that measured `delay_ms` of 
     acked(link("127.0.0.1:0", {}), 0, 1280).flight #=> 0
 """
 def acked(l, delay_ms, bytes)
+  now = (l.clock)()
   {
     **l,
-    tide: tide_ack(l.tide, {delay_ms:, bytes:, now_ms:, flight: l.flight}),
+    tide: tide_ack(l.tide, {delay_ms:, bytes:, now_ms: now, flight: l.flight}),
     flight: blue::max(0, l.flight - bytes),
-    moved: now_ms
+    moved: now
   }
 end
 
@@ -375,7 +375,7 @@ def take(l, timeout_ms)
   if f.nil?
     {link: l, from: nil, body: nil, ack: nil, idle: true}
   elsif starts_with?(f.payload, "d") or starts_with?(f.payload, "n")
-    t = now_ms
+    t = (l.clock)()
     came = framed(f.payload)
     seen = if not came.n.nil?
       seen_after(get(l.seen, f.from), came.n)
@@ -1249,6 +1249,21 @@ test "a frame on a road arrives whole, its acknowledgement names it, and the roa
   done = settled(two, told.ack, now_ms)
   assert [done.road.flight, done.road.out, done.lost, done.bytes] ==
     [0, [], [], two.flight]
+end
+
+test "a link with its own clock measures and stamps by it, and never by the host's", {
+  kind: :integration,
+  allow: %i[clock comm_scavenger]
+}
+  at = (ms) -> {channels: [:tide], clock: () -> ms}
+  a = link("127.0.0.1:0", at(100))
+  b = link("127.0.0.1:0", at(140))
+  went = pump(queue(a, address(b), "x"))
+  assert went.moved == 100
+  assert take(b, 2000).body == "x"
+  told = take(went, 2000)
+  assert told.ack.delay_ms == 40
+  assert told.link.moved == 100
 end
 
 test "one acknowledgement speaks for the frames that came together, and a frame that is alone gets its own at once", {

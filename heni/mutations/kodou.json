@@ -168,5 +168,7 @@
     "replace": "seen_after(nil, came.n)"
   },
 {"name": "every frame gets its own acknowledgement", "file": "kodou.b", "find": "l.unsaid + 1 < l.together", "replace": "l.unsaid + 1 < 1"},
-{"name": "a frame alone waits for others before it is answered", "file": "kodou.b", "find": "    if not more\n", "replace": "    if not after.nil?\n"}
+{"name": "a frame alone waits for others before it is answered", "file": "kodou.b", "find": "    if not more\n", "replace": "    if not after.nil?\n"},
+{"name": "an acknowledgement measures by the host's clock", "file": "kodou.b", "find": "    t = (l.clock)()", "replace": "    t = now_ms"},
+{"name": "a released window is stamped by the host's clock", "file": "kodou.b", "find": "def pump(l)\n  now = (l.clock)()", "replace": "def pump(l)\n  now = now_ms"}
 ]
