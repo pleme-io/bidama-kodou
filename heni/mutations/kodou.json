@@ -56,8 +56,8 @@
   {
     "name": "the window ignores flight",
     "file": "kodou.b",
-    "find": "  room = blue::max(0, l.tide.cwnd - l.flight)",
-    "replace": "  room = l.tide.cwnd"
+    "find": "  room = blue::max(0, open.tide.cwnd - open.flight)",
+    "replace": "  room = open.tide.cwnd"
   },
   {
     "name": "an ack leaves bytes in flight",
@@ -136,5 +136,35 @@
     "file": "kodou.b",
     "find": "    audio-in\n    display\n  ]",
     "replace": "    audio-in\n  ]"
+  },
+  {
+    "name": "a frame that was overtaken once counts as lost",
+    "file": "kodou.b",
+    "find": "lost = filter((e) -> e.n + 3 <= came.n, before)",
+    "replace": "lost = before"
+  },
+  {
+    "name": "the bytes of a lost frame stay on the road",
+    "file": "kodou.b",
+    "find": "flight: r.flight - sum(map((e) -> e.bytes, gone)),",
+    "replace": "flight: r.flight,"
+  },
+  {
+    "name": "the last frames of a burst are never lost",
+    "file": "kodou.b",
+    "find": "lost = filter((e) -> now - e.at > wait_ms, r.out)",
+    "replace": "lost = []"
+  },
+  {
+    "name": "a window whose frames were all lost stays shut",
+    "file": "kodou.b",
+    "find": "now - l.moved > quiet_ms",
+    "replace": "false"
+  },
+  {
+    "name": "a numbered frame is acknowledged without its number",
+    "file": "kodou.b",
+    "find": "bytes: f.bytes, n: came.n})",
+    "replace": "bytes: f.bytes})"
   }
 ]

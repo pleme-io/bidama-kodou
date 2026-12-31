@@ -6,8 +6,9 @@ The host words are `flash_*` (the comm_flash capability) and `tide_*` (comm_scav
     parts("abcdef", 4) #=> ["abcd", "ef"]
 """
 
-use("ibuki", %i[flash flash_send tide tide_ack])
+use("ibuki", %i[flash flash_send tide tide_ack tide_loss])
 use("jisho", %i[delete has?])
+use("kazu", [:sum])
 use("kyohi", [:raised])
 use("moji", %i[after_first before_first checked drop_chars take_chars])
 use("retsu", %i[first is_empty last push size])
@@ -54,7 +55,6 @@ def part_room()
   1180
 end
 
-# waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
 link: one end of the wire bound to `addr`, with the channels `channels:` names (`%i[flash tide]`), a Flash bucket from `flash:` and a Tide controller from `tide:` (ibuki's defaults), and the Tide ring's bounds from `ring:`.
 
@@ -84,12 +84,21 @@ def link(addr, opts)
     flash: flash(opts[:flash] or {}),
     tide: tide(opts[:tide] or {}),
     flight: 0,
+    moved: 0,
     evicted: 0,
     sent: nil
   }
 end
 
-# waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
+@doc """
+quiet_ms: how long a window waits for an acknowledgement before what is on the way counts as lost.
+
+    quiet_ms #=> 2000
+"""
+def quiet_ms()
+  2000
+end
+
 @doc """
 address: the host:port a link's socket is bound to, which a peer sends to.
 
@@ -144,13 +153,28 @@ end
 
 # waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
-pump: the link after the ring released what the Tide window allows: the controller's window less the bytes in flight, each frame stamped with the clock.
+pump: the link after the ring released what the Tide window allows: the controller's window less the bytes in flight, each frame stamped with the clock. When nothing was acknowledged for `quiet_ms`, what is in flight counts as lost: a lost frame is never acknowledged, so its bytes would fill the window for ever.
 
     pump(link("127.0.0.1:0", {})).flight #=> 0
 """
 def pump(l)
-  room = blue::max(0, l.tide.cwnd - l.flight)
-  {**l, flight: l.flight + tide_release(l.wire, room, now_ms)}
+  now = now_ms
+  open = if l.flight > 0 and now - l.moved > quiet_ms
+    {**l, flight: 0, tide: tide_loss(l.tide)}
+  else
+    l
+  end
+  room = blue::max(0, open.tide.cwnd - open.flight)
+  released = tide_release(open.wire, room, now)
+  {
+    **open,
+    flight: open.flight + released,
+    moved: if open.flight == 0
+      now
+    else
+      open.moved
+    end
+  }
 end
 
 @doc """
@@ -162,8 +186,97 @@ def acked(l, delay_ms, bytes)
   {
     **l,
     tide: tide_ack(l.tide, {delay_ms:, bytes:, now_ms:, flight: l.flight}),
-    flight: blue::max(0, l.flight - bytes)
+    flight: blue::max(0, l.flight - bytes),
+    moved: now_ms
   }
+end
+
+@doc """
+road: what is on the way to one peer: the frames nobody acknowledged yet, oldest first, the bytes of them, how many were ever sent, the round trip as it is felt and when the peer was last heard. A new road has none.
+
+    road.flight #=> 0
+"""
+def road()
+  {count: 0, out: [], flight: 0, rtt_ms: nil, heard: 0}
+end
+
+@doc """
+send_on: the road after one frame was sent on it at once. The frame carries its number and its acknowledgement names it. `tag` is what the sender calls it, and comes back when the frame is lost.
+
+    send_on(link("127.0.0.1:0", {}), "127.0.0.1:9", road, "bulk", :first, 0).count #=> 1
+"""
+def send_on(l, peer, r, body, tag, now)
+  bytes = tide_send(l.wire, peer, "n#{r.count}:#{body}", now)
+  {
+    **r,
+    count: r.count + 1,
+    flight: r.flight + bytes,
+    out: push(r.out, {n: r.count, at: now, bytes:, tag:})
+  }
+end
+
+def without(r, gone, out, now)
+  {
+    road: {
+      **r,
+      out:,
+      flight: r.flight - sum(map((e) -> e.bytes, gone)),
+      heard: now
+    },
+    lost: gone
+  }
+end
+
+@doc """
+settled: the `road` after an acknowledgement, and the frames it shows to be `lost`: those sent three or more before the one that arrived, which is how far frames may overtake each other (RFC 9002). An acknowledgement of a frame that is no longer on the road changes nothing but when the peer was heard.
+
+    settled(road, {n: 4}, 9) #=> {road: {**road, heard: 9}, lost: []}
+"""
+def settled(r, ack, now)
+  at = if not is_empty(r.out) and first(r.out).n == ack.n
+    0
+  else
+    position(ack.n, map((e) -> e.n, r.out))
+  end
+  if at < 0
+    {road: {**r, heard: now}, lost: []}
+  else
+    came = r.out[at]
+    before = blue::take(at, r.out)
+    lost = filter((e) -> e.n + 3 <= came.n, before)
+    felt = now - came.at
+    after = without(
+      r,
+      push(lost, came),
+      append(drop(size(lost), before), drop(at + 1, r.out)),
+      now
+    )
+    {
+      road: {
+        **after.road,
+        rtt_ms: if r.rtt_ms.nil?
+          felt
+        else
+          (7 * r.rtt_ms + felt) / 8
+        end
+      },
+      lost:
+    }
+  end
+end
+
+@doc """
+overdue: the `road` when nothing was heard for `wait_ms` and frames are on the way, and the frames that are `lost` by that: the last frames of a burst have none after them that could show it.
+
+    overdue(road, 9000, 200).lost #=> []
+"""
+def overdue(r, now, wait_ms)
+  if is_empty(r.out) or now - blue::max(r.heard, first(r.out).at) <= wait_ms
+    {road: r, lost: []}
+  else
+    lost = filter((e) -> now - e.at > wait_ms, r.out)
+    without(r, lost, drop(size(lost), r.out), now)
+  end
 end
 
 @doc """
@@ -179,9 +292,24 @@ def unmarked(payload)
   end
 end
 
-# waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
-take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured and its body delivered; an acknowledgement moves the window, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came.
+framed: the number of a data frame, nil when it was not sent on a road, and the body it carries.
+
+    framed("n12:a:b") #=> {n: 12, body: "a:b"}
+"""
+def framed(payload)
+  if starts_with?(payload, "d")
+    {n: nil, body: unmarked(payload)}
+  else
+    {
+      n: to_int(drop_chars(before_first(payload, ":"), 1)),
+      body: after_first(payload, ":")
+    }
+  end
+end
+
+@doc """
+take: the next Tide frame within `timeout_ms`: a data frame is acknowledged at once with the delay it measured, and with its number when it came on a `road`, and its body delivered; an acknowledgement moves the window, and `ack:` says the delay and the bytes in it, so that one who talks to many peers can keep a window for each of them; `idle:` when none came.
 
     take(link("127.0.0.1:0", {}), 0).idle #=> true
 """
@@ -189,15 +317,16 @@ def take(l, timeout_ms)
   f = tide_next(l.wire, timeout_ms)
   if f.nil?
     {link: l, from: nil, body: nil, ack: nil, idle: true}
-  elsif starts_with?(f.payload, "d")
+  elsif starts_with?(f.payload, "d") or starts_with?(f.payload, "n")
     t = now_ms
+    came = framed(f.payload)
     tide_send(
       l.wire,
       f.from,
-      "a#{json_stringify({delay_ms: t - f.sent_ms, bytes: f.bytes})}",
+      "a#{json_stringify({delay_ms: t - f.sent_ms, bytes: f.bytes, n: came.n})}",
       t
     )
-    {link: l, from: f.from, body: unmarked(f.payload), ack: nil, idle: false}
+    {link: l, from: f.from, body: came.body, ack: nil, idle: false}
   else
     ack = ack_of(f.payload)
     moved = if ack.nil?
@@ -210,16 +339,16 @@ def take(l, timeout_ms)
 end
 
 @doc """
-ack_of: the delay and bytes an acknowledgement's payload names, or nil for anything that is not one.
+ack_of: the delay and bytes an acknowledgement's payload names, and the number of the frame when it had one, or nil for anything that is not an acknowledgement.
 
-    ack_of("a{\"bytes\":9,\"delay_ms\":4}") #=> {delay_ms: 4, bytes: 9}
+    ack_of("a{\"bytes\":9,\"delay_ms\":4,\"n\":2}") #=> {delay_ms: 4, bytes: 9, n: 2}
 """
 def ack_of(payload)
   doc = if starts_with?(payload, "a")
     json_read(drop_chars(payload, 1)) rescue nil
   end
   if map?(doc) and integer?(doc["delay_ms"]) and integer?(doc["bytes"])
-    {delay_ms: doc["delay_ms"], bytes: doc["bytes"]}
+    {delay_ms: doc["delay_ms"], bytes: doc["bytes"], n: doc["n"]}
   end
 end
 
@@ -859,7 +988,9 @@ test "an immunity file grows by entries in crash-hash order, once each, and an e
 end
 
 test "an acknowledgement reads back only when it names its delay and bytes"
-  assert ack_of("a{\"bytes\":9,\"delay_ms\":4}") == {delay_ms: 4, bytes: 9}
+  assert ack_of("a{\"bytes\":9,\"delay_ms\":4}") ==
+    {delay_ms: 4, bytes: 9, n: nil}
+  assert ack_of("a{\"bytes\":9,\"delay_ms\":4,\"n\":2}").n == 2
   assert ack_of("a{\"bytes\":9}").nil?
   assert ack_of("a{").nil?
   assert ack_of("d{\"bytes\":9,\"delay_ms\":4}").nil?
@@ -929,6 +1060,64 @@ test "the Tide window holds what is past it in the ring until acknowledgements f
   assert tide_stats(freed.wire).queued == 1
 end
 
+test "a window whose frames were all lost opens again, and half as wide"
+  l = queue(link("127.0.0.1:0", {}), "127.0.0.1:9", "bulk")
+  stuck = {**l, flight: 12800, tide: {**l.tide, cwnd: 12800}}
+  assert pump({**stuck, moved: now_ms}).flight == 12800
+  again = pump({**stuck, moved: now_ms - 2001})
+  assert again.flight == 14
+  assert again.tide.cwnd == 6400
+end
+
+def roads(n, at)
+  {
+    **road,
+    count: n,
+    flight: 100 * n,
+    out: map((k) -> {n: k, at: at(k), bytes: 100, tag: "t#{k}"}, range(n))
+  }
+end
+
+test "an acknowledgement shows which frames are lost, and their bytes leave the road with its own"
+  r = roads(6, (k) -> k)
+  tags = (s) -> map((e) -> e.tag, s.lost)
+  one = settled(r, {n: 0}, 40)
+  assert [tags(one), one.road.flight, one.road.rtt_ms] == [[], 500, 40]
+  near = settled(one.road, {n: 3}, 43)
+  assert [tags(near), near.road.flight] == [[], 400]
+  far = settled(near.road, {n: 5}, 61)
+  assert [tags(far), far.road.flight, far.road.rtt_ms] == [%w[t1 t2], 100, 42]
+  assert map((e) -> e.n, far.road.out) == [4]
+  twice = settled(far.road, {n: 5}, 70)
+  assert twice == {road: {**far.road, heard: 70}, lost: []}
+end
+
+test "the last frames of a burst are lost when their peer stays silent, and only those that waited long enough"
+  r = {**roads(4, (k) -> 100 * k), heard: 50}
+  assert overdue(r, 250, 200) == {road: r, lost: []}
+  late = overdue(r, 251, 200)
+  assert map((e) -> e.n, late.lost) == [0]
+  assert [late.road.flight, size(late.road.out)] == [300, 3]
+  assert is_empty(overdue(late.road, 451, 200).lost)
+  assert size(overdue(late.road, 510, 200).lost) == 3
+end
+
+test "a frame on a road arrives whole, its acknowledgement names it, and the road is empty again", {
+  kind: :integration,
+  allow: %i[clock comm_scavenger]
+}
+  a = link("127.0.0.1:0", {channels: [:tide]})
+  b = link("127.0.0.1:0", {channels: [:tide]})
+  one = send_on(a, address(b), road, "x: 1", :one, now_ms)
+  two = send_on(a, address(b), one, "", :two, now_ms)
+  assert two.flight == size(text_bytes("n0:x: 1n1:")) + 18
+  assert map((_i) -> take(b, 2000).body, range(2)) == ["x: 1", ""]
+  first_back = take(a, 2000).ack
+  back = settled(two, first_back, now_ms)
+  done = settled(back.road, take(a, 2000).ack, now_ms)
+  assert [done.road.flight, done.road.out, done.lost] == [0, [], []]
+end
+
 test "a gossiped crash arrives, verifies against its hash and lands in the immunity file once"
   dir = temp_dir("kodou-gossip")
   path = path_join(dir, "kodou-gossip.json")
@@ -993,4 +1182,45 @@ test "an artifact that does not match its alert or its hash is refused, not immu
     ),
     "makes no kensa-immunity.v1 entry"
   )
+end
+
+test "gathered"
+  assert gathered(
+    node(link("127.0.0.1:0", {}), "/nonexistent/i.json"),
+    {hash: "h", index: 0, count: 2, part: "x"}
+  ).got == {"h" => {"0" => "x"}}
+end
+
+test "served"
+  assert served(
+    node(link("127.0.0.1:0", {}), "/nonexistent/i.json"),
+    "127.0.0.1:9",
+    "b3:x"
+  ).link.flight == 0
+end
+
+test "tend"
+  assert tend(node(link("127.0.0.1:0", {}), "/nonexistent/i.json"), 0).idle ==
+    true
+end
+
+test "heed"
+  assert heed(node(link("127.0.0.1:0", {}), "/nonexistent/i.json"), 0).wanted ==
+    {}
+end
+
+test "hash_ok?"
+  assert hash_ok?("b3:#{blake3_hex("x")}") == true
+end
+
+test "quiet_ms"
+  assert quiet_ms == 2000
+end
+
+test "schema"
+  assert schema == "kensa-immunity.v1"
+end
+
+test "framed"
+  assert framed("n12:a:b") == {n: 12, body: "a:b"}
 end
